@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::models::{QuotaFormat, QuotaWindow};
+use crate::models::{MetricValue, MetricValueKind, QuotaFormat, QuotaWindow, ValueMetric};
 
 use super::KimiError;
 
@@ -18,6 +18,25 @@ pub fn map_usage(body: &Value) -> Result<KimiMappedUsage, KimiError> {
     Ok(KimiMappedUsage {
         plan: plan_name(body),
         quotas: map_quotas(body)?,
+    })
+}
+
+pub fn map_moonshot_balance(body: &Value) -> Result<ValueMetric, KimiError> {
+    let balance = number(
+        body.get("data")
+            .and_then(|data| data.get("available_balance")),
+    )
+    .ok_or(KimiError::InvalidResponse)?;
+    Ok(ValueMetric {
+        id: "balance".into(),
+        label: "Balance".into(),
+        values: vec![MetricValue {
+            number: balance,
+            kind: MetricValueKind::Dollars,
+            label: None,
+            estimated: false,
+        }],
+        expiries_at: Vec::new(),
     })
 }
 
@@ -179,7 +198,7 @@ mod tests {
     use chrono::{TimeZone, Utc};
     use serde_json::{json, Value};
 
-    use super::{map_usage, plan_name, DEFAULT_WINDOW_PERIOD_SECONDS};
+    use super::{map_moonshot_balance, map_usage, plan_name, DEFAULT_WINDOW_PERIOD_SECONDS};
     use crate::models::QuotaFormat;
 
     fn captured() -> Value {
@@ -312,5 +331,15 @@ mod tests {
         );
         assert_eq!(plan_name(&json!({"user":{"membership":{}}})), None);
         assert_eq!(plan_name(&json!({})), None);
+    }
+
+    #[test]
+    fn moonshot_balance_maps_available_balance() {
+        let body = json!({"code":0,"data":{"available_balance":14.99,"voucher_balance":5.0,
+            "cash_balance":9.99},"status":true});
+        let metric = map_moonshot_balance(&body).unwrap();
+        assert_eq!(metric.id, "balance");
+        assert_eq!(metric.values[0].number, 14.99);
+        assert!(map_moonshot_balance(&json!({"data":{}})).is_err());
     }
 }

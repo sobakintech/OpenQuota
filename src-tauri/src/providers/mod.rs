@@ -300,6 +300,10 @@ mod tests {
                     "API Keys".into(),
                     "https://www.kimi.com/code/console".into()
                 ),
+                (
+                    "Moonshot Console".into(),
+                    "https://platform.moonshot.ai/console".into()
+                ),
             ]
         );
         assert_eq!(

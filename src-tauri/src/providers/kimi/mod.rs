@@ -16,7 +16,7 @@ use crate::models::{
 use self::{
     auth::KimiAuthStore,
     client::{EndpointResponse, KimiClient},
-    mapper::map_usage,
+    mapper::{map_moonshot_balance, map_usage},
 };
 
 use super::{ProviderError, UsageProvider};
@@ -31,6 +31,7 @@ pub(crate) fn definition() -> ProviderDefinition {
         links: vec![
             ProviderLink::new("Dashboard", "https://www.kimi.com/code/console"),
             ProviderLink::new("API Keys", "https://www.kimi.com/code/console"),
+            ProviderLink::new("Moonshot Console", "https://platform.moonshot.ai/console"),
         ],
         metrics: vec![
             MetricDefinition::quota(
@@ -42,7 +43,8 @@ pub(crate) fn definition() -> ProviderDefinition {
                 MetricSection::AlwaysVisible,
                 true,
                 "S",
-            ),
+            )
+            .hidden_when_empty(),
             MetricDefinition::quota(
                 "kimi.weekly",
                 "Weekly",
@@ -52,7 +54,19 @@ pub(crate) fn definition() -> ProviderDefinition {
                 MetricSection::AlwaysVisible,
                 true,
                 "W",
-            ),
+            )
+            .hidden_when_empty(),
+            MetricDefinition::value(
+                "kimi.balance",
+                "Balance",
+                "balance",
+                true,
+                MetricSection::AlwaysVisible,
+                false,
+                "B",
+                None,
+            )
+            .hidden_when_empty(),
         ],
     }
 }
@@ -61,7 +75,7 @@ pub(crate) fn definition() -> ProviderDefinition {
 pub(super) enum KimiError {
     #[error("Add a Kimi API key in Customize or set KIMI_API_KEY.")]
     MissingKey,
-    #[error("The Kimi API key is invalid. Check it in the Kimi Code console.")]
+    #[error("The Kimi API key is invalid. Use a Kimi Code or Moonshot platform key.")]
     InvalidKey,
     #[error("Could not reach Kimi. Check your internet connection.")]
     ConnectionFailed,
@@ -112,13 +126,34 @@ impl KimiProvider {
     }
 
     fn refresh_snapshot(&self, api_key: &str) -> Result<ProviderSnapshot, ProviderError> {
-        let response = required_response(self.client.fetch(api_key))?;
+        let response = self.client.fetch(api_key)?;
+        // Moonshot platform keys are rejected by Kimi Code; they only expose a prepaid balance.
+        if response.status == StatusCode::UNAUTHORIZED {
+            return self.refresh_moonshot_snapshot(api_key);
+        }
+        let response = required_response(Ok(response))?;
         let mapped = map_usage(&response.body)?;
         Ok(ProviderSnapshot {
             provider_id: "kimi".into(),
             plan: mapped.plan,
             quotas: mapped.quotas,
             value_metrics: Vec::new(),
+            status_metrics: Vec::new(),
+            notices: Vec::new(),
+            usage: UsageHistory::default(),
+            warnings: Vec::new(),
+            refreshed_at: Utc::now(),
+        })
+    }
+
+    fn refresh_moonshot_snapshot(&self, api_key: &str) -> Result<ProviderSnapshot, ProviderError> {
+        let response = required_response(self.client.fetch_moonshot_balance(api_key))?;
+        let balance = map_moonshot_balance(&response.body)?;
+        Ok(ProviderSnapshot {
+            provider_id: "kimi".into(),
+            plan: Some("Pay as you go".into()),
+            quotas: Vec::new(),
+            value_metrics: vec![balance],
             status_metrics: Vec::new(),
             notices: Vec::new(),
             usage: UsageHistory::default(),
@@ -263,6 +298,26 @@ mod tests {
     }
 
     #[test]
+    fn moonshot_platform_key_falls_back_to_balance() {
+        let usages = test_http::serve_once(401, &[], "{}");
+        let balance = test_http::serve_once(
+            200,
+            &[],
+            r#"{"code":0,"data":{"available_balance":14.99,"voucher_balance":5,"cash_balance":9.99}}"#,
+        );
+        let provider = KimiProvider::with_dependencies(
+            auth(Some("sk-moonshot")),
+            KimiClient::for_test_with_balance(&usages, &balance, Duration::from_secs(1)),
+        );
+
+        let snapshot = provider.refresh().unwrap();
+        assert_eq!(snapshot.plan.as_deref(), Some("Pay as you go"));
+        assert!(snapshot.quotas.is_empty());
+        assert_eq!(snapshot.value_metrics[0].id, "balance");
+        assert_eq!(snapshot.value_metrics[0].values[0].number, 14.99);
+    }
+
+    #[test]
     fn missing_invalid_and_rate_limited_keys_are_distinct() {
         let missing = KimiProvider::with_dependencies(
             auth(None),
@@ -277,7 +332,8 @@ mod tests {
 
         let invalid = KimiProvider::with_dependencies(
             auth(Some("bad-key")),
-            KimiClient::for_test(
+            KimiClient::for_test_with_balance(
+                &test_http::serve_once(401, &[], "{}"),
                 &test_http::serve_once(401, &[], "{}"),
                 Duration::from_secs(1),
             ),
@@ -321,7 +377,7 @@ mod tests {
                 .iter()
                 .map(|link| link.label.as_str())
                 .collect::<Vec<_>>(),
-            ["Dashboard", "API Keys"]
+            ["Dashboard", "API Keys", "Moonshot Console"]
         );
     }
 }
