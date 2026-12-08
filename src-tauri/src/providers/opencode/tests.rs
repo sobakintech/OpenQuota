@@ -785,3 +785,122 @@ fn v2_reads_hosted_totals_and_deduplicates_migrated_messages() {
     connection.execute("DROP TABLE message", []).unwrap();
     assert_eq!(scan(vec![path]).usage.today.unwrap().tokens, 200);
 }
+
+fn create_credential_table(connection: &Connection) {
+    connection
+        .execute(
+            "CREATE TABLE credential (
+                id TEXT PRIMARY KEY,
+                integration_id TEXT,
+                label TEXT NOT NULL,
+                value TEXT NOT NULL,
+                active INTEGER,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            )",
+            [],
+        )
+        .unwrap();
+}
+
+fn insert_credential(
+    connection: &Connection,
+    id: &str,
+    integration: &str,
+    value: &str,
+    active: Option<i64>,
+    updated: i64,
+) {
+    connection
+        .execute(
+            "INSERT INTO credential VALUES (?1, ?2, 'label', ?3, ?4, 0, ?5)",
+            params![id, integration, value, active, updated],
+        )
+        .unwrap();
+}
+
+#[test]
+fn go_key_is_read_from_database_credentials_before_stale_auth_file() {
+    let directory = tempdir().unwrap();
+    let paths = OpenCodePaths::for_data_directory(directory.path().to_path_buf());
+    fs::write(
+        directory.path().join("auth.json"),
+        r#"{"opencode-go":{"type":"api","key":"legacy-key"}}"#,
+    )
+    .unwrap();
+    let connection = create_database(&directory.path().join("opencode.db"), true);
+    create_credential_table(&connection);
+    insert_credential(
+        &connection,
+        "a",
+        "openrouter",
+        r#"{"type":"key","key":"other"}"#,
+        Some(1),
+        9,
+    );
+    insert_credential(
+        &connection,
+        "b",
+        "opencode-go",
+        r#"{"type":"key","key":"newer-inactive"}"#,
+        None,
+        5,
+    );
+    insert_credential(
+        &connection,
+        "c",
+        "opencode-go",
+        r#"{"type":"key","key":" active-key "}"#,
+        Some(1),
+        3,
+    );
+    insert_credential(&connection, "d", "opencode-go", "not json", Some(1), 7);
+
+    assert_eq!(paths.go_api_key().unwrap().unwrap().as_str(), "active-key");
+
+    connection
+        .execute(
+            "DELETE FROM credential WHERE integration_id = 'opencode-go'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(paths.go_api_key().unwrap().unwrap().as_str(), "legacy-key");
+}
+
+#[test]
+fn database_credential_alone_populates_go_quotas() {
+    let directory = tempdir().unwrap();
+    let connection = create_database(&directory.path().join("opencode.db"), true);
+    create_credential_table(&connection);
+    insert_credential(
+        &connection,
+        "c",
+        "opencode-go",
+        r#"{"type":"key","key":"db-key"}"#,
+        Some(1),
+        1,
+    );
+    drop(connection);
+    let body = serde_json::json!({
+        "usage": {
+            "rolling": {"percent": 4, "resetsAt": "2026-08-12T12:00:00Z"},
+            "weekly": {"percent": 3, "resetsAt": "2026-08-17T00:00:00Z"},
+            "monthly": {"percent": 2, "resetsAt": "2026-09-05T00:00:00Z"}
+        }
+    })
+    .to_string();
+    let url = crate::providers::test_http::serve_once(200, &[], &body);
+    let provider = OpenCodeProvider::with_dependencies(
+        OpenCodePaths::for_data_directory(directory.path().to_path_buf()),
+        test_client(&url),
+        pricing_store(directory.path()),
+        now(),
+    );
+
+    assert!(provider.has_local_credentials());
+    let snapshot = provider.refresh().unwrap();
+
+    assert_eq!(snapshot.plan.as_deref(), Some("Go"));
+    assert_eq!(snapshot.quotas.len(), 3);
+    assert_eq!(snapshot.quotas[0].used_percent, 4.0);
+}

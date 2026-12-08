@@ -47,6 +47,23 @@ impl OpenCodePaths {
     }
 
     pub(crate) fn go_api_key(&self) -> Result<Option<Zeroizing<String>>, OpenCodeError> {
+        if let Some(key) = self.stored_go_api_key() {
+            return Ok(Some(key));
+        }
+        self.auth_file_go_api_key()
+    }
+
+    // Newer OpenCode releases keep credentials in the database instead of auth.json.
+    fn stored_go_api_key(&self) -> Option<Zeroizing<String>> {
+        self.database_files()
+            .ok()?
+            .iter()
+            .filter_map(|path| super::database::go_api_key(path).ok().flatten())
+            .max_by_key(|stored| (stored.active, stored.updated_at))
+            .map(|stored| stored.key)
+    }
+
+    fn auth_file_go_api_key(&self) -> Result<Option<Zeroizing<String>>, OpenCodeError> {
         let path = self.data_directory.join("auth.json");
         let file = match fs::File::open(path) {
             Ok(file) => file,

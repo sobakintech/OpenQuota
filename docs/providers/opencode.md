@@ -21,9 +21,9 @@ the OpenCode data directory.
 
 ## Sign-in and local data
 
-For OpenCode v2, set `OPENCODE_GO_API_KEY` to a Go workspace API key in the environment used to
-launch OpenQuota. Older installations can continue using the Go key in their OpenCode auth file.
-The key is used for the account-wide Go meters.
+OpenQuota reads the OpenCode Go key from OpenCode's local database (v2) or its auth file (older
+releases). You can also set `OPENCODE_GO_API_KEY` to a Go workspace API key in the environment used
+to launch OpenQuota; it takes priority. The key is used for the account-wide Go meters.
 
 Local history works independently of sign-in. OpenQuota reads both generations of the OpenCode
 message database and counts migrated messages once. It respects `OPENCODE_DATA_DIR`,

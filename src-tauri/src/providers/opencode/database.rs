@@ -7,6 +7,7 @@ use std::{
 
 use rusqlite::{types::ValueRef, Connection, OpenFlags, Row};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::pricing::ModelPricing;
 
@@ -127,6 +128,50 @@ fn load_v2_records(
         }
     }
     Ok(records)
+}
+
+pub(crate) struct StoredGoKey {
+    pub(crate) active: bool,
+    pub(crate) updated_at: i64,
+    pub(crate) key: Zeroizing<String>,
+}
+
+pub(crate) fn go_api_key(path: &Path) -> Result<Option<StoredGoKey>, ()> {
+    let connection = open_read_only(path)?;
+    let Some(columns) = table_columns(&connection, "credential")? else {
+        return Ok(None);
+    };
+    if !columns.contains("integration_id") || !columns.contains("value") {
+        return Ok(None);
+    }
+    let active = if columns.contains("active") {
+        "COALESCE(active, 0)"
+    } else {
+        "0"
+    };
+    let updated_at = if columns.contains("time_updated") {
+        "COALESCE(time_updated, 0)"
+    } else {
+        "0"
+    };
+    let sql = format!(
+        "SELECT json_extract(value,'$.key'), {active}, {updated_at} FROM credential          WHERE integration_id = 'opencode-go'            AND json_valid(value)            AND json_type(value,'$.key') = 'text'          ORDER BY 2 DESC, 3 DESC"
+    );
+    let mut statement = connection.prepare(&sql).map_err(|_| ())?;
+    let mut rows = statement.query([]).map_err(|_| ())?;
+    while let Some(row) = rows.next().map_err(|_| ())? {
+        let raw = Zeroizing::new(row.get::<_, String>(0).map_err(|_| ())?);
+        let key = raw.trim();
+        if key.is_empty() {
+            continue;
+        }
+        return Ok(Some(StoredGoKey {
+            active: row.get::<_, i64>(1).map_err(|_| ())? != 0,
+            updated_at: row.get::<_, i64>(2).map_err(|_| ())?,
+            key: Zeroizing::new(key.to_owned()),
+        }));
+    }
+    Ok(None)
 }
 
 fn numeric_cost_sql(alias: &str) -> String {
