@@ -3,6 +3,7 @@
   import { deleteProviderApiKey, getProviderApiKeyState, saveProviderApiKey } from './backend';
   import Icon from './Icon.svelte';
   import ProviderIcon from './ProviderIcon.svelte';
+  import { providerFamily } from './providerIconPaths';
   import type { ApiKeyStatus, ProviderApiKeyState } from './types';
 
   interface Props {
@@ -25,6 +26,9 @@
   let editorToggle = $state<HTMLButtonElement>();
   let removeTrigger = $state<HTMLButtonElement>();
   let removeCancelButton = $state<HTMLButtonElement>();
+  const usesSessionKey = $derived(providerFamily(providerId) === 'claude');
+  const title = $derived(usesSessionKey ? 'claude.ai Session Key' : 'API Key');
+  const keyName = $derived(usesSessionKey ? 'session key' : 'API key');
   const status = $derived<ApiKeyStatus>(credentialState?.status ?? 'notSet');
   const editable = $derived(status === 'notSet' || overrideExternal);
   const canClear = $derived(status === 'saved' || status === 'overrideActive');
@@ -146,8 +150,8 @@
 </script>
 
 {#if supported}
-  <section class="api-key-section" aria-label={`${providerName} API Key`}>
-    <h2>API Key</h2>
+  <section class="api-key-section" aria-label={`${providerName} ${title}`}>
+    <h2>{title}</h2>
     <div class="api-key-card">
       <div class="api-key-summary">
         <ProviderIcon {providerId} size={18} />
@@ -170,14 +174,16 @@
                   bind:value={apiKey}
                   autocomplete="off"
                   spellcheck="false"
-                  placeholder="Paste API key"
-                  aria-label={`${providerName} API key`}
+                  placeholder={usesSessionKey
+                    ? 'Paste sessionKey cookie (sk-ant-sid…)'
+                    : 'Paste API key'}
+                  aria-label={`${providerName} ${keyName}`}
                   disabled={saving}
                 />
                 <button
                   class="field-icon"
                   type="button"
-                  aria-label={revealInput ? 'Hide API key' : 'Show API key'}
+                  aria-label={revealInput ? `Hide ${keyName}` : `Show ${keyName}`}
                   onclick={() => (revealInput = !revealInput)}
                 >
                   <Icon name={revealInput ? 'eye-off' : 'eye'} size={15} />
@@ -204,8 +210,8 @@
                     disabled={saving || confirmingRemoval}
                     aria-controls={`remove-api-key-${providerId}`}
                     aria-expanded={confirmingRemoval}
-                    aria-label="Remove saved API key"
-                    title="Remove saved API key"
+                    aria-label={`Remove saved ${keyName}`}
+                    title={`Remove saved ${keyName}`}
                     onclick={() => void requestRemoval()}
                   >
                     <Icon name="clear-filled" size={16} strokeWidth={1.8} />
@@ -215,7 +221,7 @@
                   class="api-key-source-field"
                   type="text"
                   use:displayValue={sourceLabel}
-                  aria-label={`${providerName} API key source`}
+                  aria-label={`${providerName} ${keyName} source`}
                   disabled
                 />
               </div>
@@ -227,7 +233,7 @@
                   aria-labelledby={`remove-api-key-title-${providerId}`}
                   aria-describedby={`remove-api-key-message-${providerId}`}
                 >
-                  <strong id={`remove-api-key-title-${providerId}`}>Remove saved API key?</strong>
+                  <strong id={`remove-api-key-title-${providerId}`}>Remove saved {keyName}?</strong>
                   <span id={`remove-api-key-message-${providerId}`}
                     >The saved key will be removed from secure storage. This can't be undone.</span
                   >

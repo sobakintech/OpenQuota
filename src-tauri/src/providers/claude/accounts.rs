@@ -127,6 +127,27 @@ pub(super) fn identity_for_scope(scope: &ClaudeCredentialScope) -> Option<String
     identity.map(|identity| identity_stamp(&identity))
 }
 
+pub(super) fn organization_for_scope(scope: &ClaudeCredentialScope) -> Option<String> {
+    let path = match scope {
+        ClaudeCredentialScope::Standard => {
+            let home = home_directory();
+            let configured = env_text("CLAUDE_CONFIG_DIR");
+            let configured = configured
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && !value.contains(','));
+            default_state_path(&home, &default_root(&home, configured))
+        }
+        ClaudeCredentialScope::ConfigDir { path, .. } => path.join(".claude.json"),
+    };
+    let state: ClaudeStateFile = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    state
+        .oauth_account?
+        .organization_uuid
+        .and_then(nonempty)
+        .map(|value| value.to_ascii_lowercase())
+}
+
 fn reconcile_accounts(
     storage: &Storage,
     discovery: DiscoveredClaudeAccounts,
@@ -319,20 +340,27 @@ fn discover_in(
     }
 }
 
+fn default_root(home: &Path, configured: Option<&str>) -> PathBuf {
+    configured
+        .map(|value| expand_home(value, home))
+        .unwrap_or_else(|| home.join(".claude"))
+}
+
+fn default_state_path(home: &Path, root: &Path) -> PathBuf {
+    if canonical(root) == canonical(&home.join(".claude")) {
+        home.join(".claude.json")
+    } else {
+        root.join(".claude.json")
+    }
+}
+
 fn observe_default(home: &Path, config: Option<&str>) -> DefaultAccount {
     let configured = config.map(str::trim).filter(|value| !value.is_empty());
     if configured.is_some_and(|value| value.contains(',')) {
         return DefaultAccount::Unresolved;
     }
-    let root = configured
-        .map(|value| expand_home(value, home))
-        .unwrap_or_else(|| home.join(".claude"));
-    let identity_path = if canonical(&root) == canonical(&home.join(".claude")) {
-        home.join(".claude.json")
-    } else {
-        root.join(".claude.json")
-    };
-    let state = match fs::read(&identity_path) {
+    let root = default_root(home, configured);
+    let state = match fs::read(default_state_path(home, &root)) {
         Ok(bytes) => parse_identity(&bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return if root.join(".credentials.json").is_file() {

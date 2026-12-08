@@ -4,13 +4,15 @@ use serde_json::Value;
 
 use super::ClaudeError;
 
+const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+
 pub(super) struct UsageEndpoint(reqwest::Url);
 
 impl UsageEndpoint {
     pub(super) fn from_base(base: &str) -> Result<Self, ClaudeError> {
         let mut url = reqwest::Url::parse(base.trim_end_matches('/'))
             .map_err(|_| ClaudeError::InvalidOAuthUrl)?;
-        let host = url.host_str().ok_or(ClaudeError::InvalidOAuthUrl)?;
+        url.host_str().ok_or(ClaudeError::InvalidOAuthUrl)?;
         if !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
@@ -19,12 +21,7 @@ impl UsageEndpoint {
             return Err(ClaudeError::InvalidOAuthUrl);
         }
         if url.scheme() != "https" {
-            let loopback = host == "localhost"
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback());
-            if url.scheme() != "http" || !loopback {
+            if url.scheme() != "http" || !is_loopback(&url) {
                 return Err(ClaudeError::InvalidOAuthUrl);
             }
         }
@@ -58,30 +55,33 @@ impl ClaudeClient {
         })
     }
 
+    // Plain HTTP is accepted only for a validated loopback endpoint.
+    fn client_for(&self, url: &reqwest::Url) -> Result<Client, ClaudeError> {
+        if url.scheme() != "http" {
+            return Ok(self.client.clone());
+        }
+        Client::builder()
+            .no_proxy()
+            .resolve_to_addrs(
+                "localhost",
+                &[
+                    (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+                    (std::net::Ipv6Addr::LOCALHOST, 0).into(),
+                ],
+            )
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(self.timeout)
+            .build()
+            .map_err(|_| ClaudeError::ConnectionFailed)
+    }
+
     pub fn fetch_usage(
         &self,
         token: &str,
         endpoint: &UsageEndpoint,
     ) -> Result<(StatusCode, Value, Option<u64>), ClaudeError> {
         let started = std::time::Instant::now();
-        // Plain HTTP is accepted only for a validated loopback endpoint.
-        let client = if endpoint.0.scheme() == "http" {
-            Client::builder()
-                .no_proxy()
-                .resolve_to_addrs(
-                    "localhost",
-                    &[
-                        (std::net::Ipv4Addr::LOCALHOST, 0).into(),
-                        (std::net::Ipv6Addr::LOCALHOST, 0).into(),
-                    ],
-                )
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(self.timeout)
-                .build()
-                .map_err(|_| ClaudeError::ConnectionFailed)?
-        } else {
-            self.client.clone()
-        };
+        let client = self.client_for(&endpoint.0)?;
         let response = client
             .get(endpoint.0.clone())
             .bearer_auth(token.trim())
@@ -112,6 +112,89 @@ impl ClaudeClient {
         };
         Ok((status, body, retry_after))
     }
+
+    pub fn fetch_web_usage(
+        &self,
+        web_base: &str,
+        session_key: &str,
+        organization: &str,
+    ) -> Result<(StatusCode, Value, Option<u64>), ClaudeError> {
+        self.fetch_web(
+            &format!("{web_base}/api/organizations/{organization}/usage"),
+            session_key,
+            "usage",
+        )
+    }
+
+    pub fn fetch_web_organizations(
+        &self,
+        web_base: &str,
+        session_key: &str,
+    ) -> Result<(StatusCode, Value, Option<u64>), ClaudeError> {
+        self.fetch_web(
+            &format!("{web_base}/api/organizations"),
+            session_key,
+            "organizations",
+        )
+    }
+
+    fn fetch_web(
+        &self,
+        url: &str,
+        session_key: &str,
+        label: &str,
+    ) -> Result<(StatusCode, Value, Option<u64>), ClaudeError> {
+        let started = std::time::Instant::now();
+        let session_key = session_key.trim();
+        let session_key = session_key
+            .strip_prefix("sessionKey=")
+            .unwrap_or(session_key);
+        let url = reqwest::Url::parse(url).map_err(|_| ClaudeError::InvalidOAuthUrl)?;
+        if url.scheme() == "http" && !is_loopback(&url) {
+            return Err(ClaudeError::InvalidOAuthUrl);
+        }
+        let response = self
+            .client_for(&url)?
+            .get(url)
+            .header("Cookie", format!("sessionKey={session_key}"))
+            .header("Accept", "application/json")
+            .header("anthropic-client-platform", "web_claude_ai")
+            .header("User-Agent", WEB_USER_AGENT)
+            .send()
+            .map_err(|_| {
+                crate::app_warn!("http", "claude.ai {label} request failed (transport)");
+                ClaudeError::ConnectionFailed
+            })?;
+        let status = response.status();
+        crate::app_debug!(
+            "http",
+            "claude.ai {label} HTTP {} ({}ms)",
+            status.as_u16(),
+            started.elapsed().as_millis()
+        );
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| parse_retry_after(value, Utc::now()));
+        // Cloudflare challenges and some auth errors arrive as HTML, so only success needs JSON.
+        let body = if status.is_success() {
+            response.json().map_err(|_| ClaudeError::InvalidResponse)?
+        } else {
+            Value::Null
+        };
+        Ok((status, body, retry_after))
+    }
+}
+
+fn is_loopback(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
 }
 
 fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<u64> {

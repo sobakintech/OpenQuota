@@ -229,18 +229,19 @@ pub async fn delete_provider_api_key(
     let credential_guard = settings.lock_credential_mutation().await;
     settings.record_provider_credential_mutation();
     let provider_for_delete = provider_id.clone();
-    let applied = tauri::async_runtime::spawn_blocking(move || {
+    let (applied, has_local_credentials) = tauri::async_runtime::spawn_blocking(move || {
         mutate_api_key(
             runtime.as_ref(),
             provider_for_delete,
             ApiKeyMutation::Delete,
         )
+        .map(|applied| (applied, runtime.has_local_credentials()))
     })
     .await
     .map_err(|_| "The API key could not be removed.".to_owned())??;
 
     let command_guard = settings.lock_command_mutation().await;
-    let detected = applied.state.status != ApiKeyStatus::NotSet;
+    let detected = applied.state.status != ApiKeyStatus::NotSet || has_local_credentials;
     let settings_reconciled = match reconcile_provider_credential_state(
         &app,
         &service,

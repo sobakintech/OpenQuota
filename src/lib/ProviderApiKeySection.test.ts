@@ -23,6 +23,21 @@ describe('ProviderApiKeySection', () => {
 
   afterEach(cleanup);
 
+  it('labels Claude credentials as a claude.ai session key', async () => {
+    render(ProviderApiKeySection, {
+      providerId: 'claude@1234abcd',
+      providerName: 'Claude',
+    });
+    expect(
+      await screen.findByRole('region', { name: 'Claude claude.ai Session Key' }),
+    ).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    expect(screen.getByLabelText('Claude session key')).toHaveAttribute(
+      'placeholder',
+      'Paste sessionKey cookie (sk-ant-sid…)',
+    );
+  });
+
   it('saves a new key through the provider capability without rendering it afterward', async () => {
     render(ProviderApiKeySection, {
       providerId: 'openrouter',
