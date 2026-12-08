@@ -147,6 +147,7 @@ export interface MetricDefinition {
   defaultSection: MetricSection;
   defaultPinned: boolean;
   tray: TrayMetricDefinition | null;
+  hideWhenEmpty?: boolean;
 }
 
 export interface ProviderLink {

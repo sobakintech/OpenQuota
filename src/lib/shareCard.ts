@@ -1,4 +1,4 @@
-import type { ProviderCatalogIndex } from './metrics';
+import { metricHiddenWhenEmpty, type ProviderCatalogIndex } from './metrics';
 import {
   formatMetricNumber,
   formatMetricValue,
@@ -118,7 +118,7 @@ export function buildProviderShareRows(
 
   for (const metric of visible) {
     const definition = catalog.metric(metric.id);
-    if (!definition) continue;
+    if (!definition || metricHiddenWhenEmpty(definition, snapshot)) continue;
     const source = definition.source;
     if (source.kind === 'quota' || source.kind === 'quotaOrValue') {
       const quota = snapshot.quotas.find((item) => item.id === source.sourceId);

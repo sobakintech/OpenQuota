@@ -70,4 +70,27 @@ export function usageSourceNote(catalog: ProviderCatalogIndex, snapshot: Provide
   );
 }
 
+export function metricHiddenWhenEmpty(
+  definition: MetricDefinition | undefined,
+  snapshot: ProviderSnapshot,
+) {
+  if (!definition?.hideWhenEmpty) return false;
+  const source = definition.source;
+  switch (source.kind) {
+    case 'quota':
+      return !snapshot.quotas.some((item) => item.id === source.sourceId);
+    case 'value':
+      return !snapshot.valueMetrics.some((item) => item.id === source.sourceId);
+    case 'quotaOrValue':
+      return (
+        !snapshot.quotas.some((item) => item.id === source.sourceId) &&
+        !snapshot.valueMetrics.some((item) => item.id === source.sourceId)
+      );
+    case 'status':
+      return !snapshot.statusMetrics.some((item) => item.id === source.sourceId);
+    default:
+      return false;
+  }
+}
+
 export const emptyProviderCatalog = new ProviderCatalogIndex({ providers: [] });

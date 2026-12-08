@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { codexState, providerCatalog } from '../test/appFixtures';
-import { ProviderCatalogIndex, usageSourceNote } from './metrics';
+import { metricHiddenWhenEmpty, ProviderCatalogIndex, usageSourceNote } from './metrics';
+import type { MetricDefinition } from './types';
 
 describe('provider catalog index', () => {
   it('indexes provider identity and metric metadata from bootstrap data', () => {
@@ -63,5 +64,29 @@ describe('provider catalog index', () => {
     expect(() => new ProviderCatalogIndex({ providers: [duplicateMetric] })).toThrow(
       'Duplicate metric definition: codex.session',
     );
+  });
+
+  it('hides opted-in metrics only when the snapshot has no matching data', () => {
+    const snapshot = codexState.snapshot!;
+    const balance: MetricDefinition = {
+      id: 'kimi.balance',
+      label: 'Balance',
+      source: { kind: 'value', sourceId: 'balance' },
+      pinnable: true,
+      defaultEnabled: true,
+      defaultSection: 'alwaysVisible',
+      defaultPinned: false,
+      tray: { shortLabel: 'B', suffix: null },
+      hideWhenEmpty: true,
+    };
+
+    expect(metricHiddenWhenEmpty(balance, snapshot)).toBe(true);
+    expect(metricHiddenWhenEmpty({ ...balance, hideWhenEmpty: false }, snapshot)).toBe(false);
+    expect(
+      metricHiddenWhenEmpty(balance, {
+        ...snapshot,
+        valueMetrics: [{ id: 'balance', label: 'Balance', values: [], expiriesAt: [] }],
+      }),
+    ).toBe(false);
   });
 });

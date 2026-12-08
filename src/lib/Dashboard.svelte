@@ -11,7 +11,7 @@
   import MetricRenderer from './MetricRenderer.svelte';
   import TotalSpend from './TotalSpend.svelte';
   import type { SpendProjection } from './totalSpend';
-  import type { ProviderCatalogIndex } from './metrics';
+  import { metricHiddenWhenEmpty, type ProviderCatalogIndex } from './metrics';
   import { canRenameProvider } from './providerNames';
   import type {
     AppSettings,
@@ -78,6 +78,8 @@
     onOpenUpdatePage,
   }: Props = $props();
   const metricDefinition = (id: string) => catalog.metric(id);
+  const hiddenForSnapshot = (id: string, snapshot: ProviderSnapshot | null | undefined) =>
+    !!snapshot && metricHiddenWhenEmpty(catalog.metric(id), snapshot);
   const providerDisplayName = (id: string) => catalog.displayName(id, settings.providerNames);
   const providerSupportsSpend = (id: string) => catalog.supportsSpend(id);
   const emptyUsage: UsageHistory = {
@@ -125,10 +127,16 @@
         state,
         snapshot: state?.snapshot ?? emptyProviderSnapshot(provider.id),
         alwaysMetrics: provider.metrics.filter(
-          (metric) => metric.enabled && metric.section === 'alwaysVisible',
+          (metric) =>
+            metric.enabled &&
+            metric.section === 'alwaysVisible' &&
+            !hiddenForSnapshot(metric.id, state?.snapshot),
         ),
         demandMetrics: provider.metrics.filter(
-          (metric) => metric.enabled && metric.section === 'onDemand',
+          (metric) =>
+            metric.enabled &&
+            metric.section === 'onDemand' &&
+            !hiddenForSnapshot(metric.id, state?.snapshot),
         ),
         links: catalog.provider(provider.id)?.links ?? [],
       };

@@ -343,6 +343,8 @@ pub struct MetricDefinition {
     pub default_section: MetricSection,
     pub default_pinned: bool,
     pub tray: Option<TrayMetricDefinition>,
+    #[serde(default)]
+    pub hide_when_empty: bool,
 }
 
 impl MetricDefinition {
@@ -370,7 +372,13 @@ impl MetricDefinition {
                 short_label: short_label.into(),
                 suffix: tray_suffix.map(str::to_owned),
             }),
+            hide_when_empty: false,
         }
+    }
+
+    pub fn hidden_when_empty(mut self) -> Self {
+        self.hide_when_empty = true;
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
