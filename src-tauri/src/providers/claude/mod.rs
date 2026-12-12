@@ -16,13 +16,14 @@ use thiserror::Error;
 use crate::{
     models::{
         MetricDefinition, MetricSection, ProviderDefinition, ProviderLink, ProviderNotice,
-        ProviderNoticeTone, ProviderSnapshot, UsagePeriodSelection,
+        ProviderNoticeTone, ProviderSnapshot, SnapshotSource, UsagePeriodSelection,
     },
     pricing::{ModelPricing, PricingStore},
     providers::api_key::ApiKeyStore,
-    storage::Storage,
+    storage::{ClaudeRateLimit, Storage},
 };
 
+const RATE_LIMIT_BACKOFF_MINUTES: [i64; 5] = [5, 10, 20, 40, 60];
 const WEB_BASE: &str = "https://claude.ai";
 const SESSION_KEY_ENVIRONMENT_NAMES: &[&str] = &["CLAUDE_SESSION_KEY"];
 
@@ -136,7 +137,9 @@ use self::{
     local_usage::scan_local_usage,
     mapper::map_usage,
 };
-use crate::providers::log_usage::scan_or_cached_usage;
+use crate::providers::{
+    log_usage::scan_or_cached_usage, CacheIdentity, ProviderError, ProviderRefresh,
+};
 
 #[derive(Debug, Error)]
 pub enum ClaudeError {
@@ -164,6 +167,8 @@ pub enum ClaudeError {
     LocalUsage,
     #[error("Claude account settings could not be loaded.")]
     AccountStore(#[from] crate::storage::StorageError),
+    #[error("Claude refresh state is unavailable.")]
+    RefreshStateUnavailable,
 }
 
 pub struct ClaudeProvider {
@@ -176,9 +181,7 @@ pub struct ClaudeProvider {
     storage: Arc<Storage>,
     pricing: Arc<PricingStore>,
     client: ClaudeClient,
-    cached_credential_fingerprint: Mutex<Option<[u8; 32]>>,
-    last_good: Mutex<Option<ProviderSnapshot>>,
-    rate_limited_until: Mutex<Option<chrono::DateTime<Utc>>>,
+    live_usage: Mutex<LiveUsageState>,
     session_key: Option<ApiKeyStore>,
     web_base: String,
     web_organization: Mutex<Option<String>>,
@@ -188,6 +191,13 @@ enum WebUsageOutcome {
     Snapshot(serde_json::Value),
     SessionKeyRejected,
     Unavailable,
+}
+
+#[derive(Default)]
+struct LiveUsageState {
+    credential_fingerprint: Option<[u8; 32]>,
+    last_good: Option<ProviderSnapshot>,
+    rate_limit: Option<ClaudeRateLimit>,
 }
 
 struct ClaudeRuntimeConfig {
@@ -259,29 +269,20 @@ fn runtime_configs(discovery: accounts::ClaudeAccountDiscovery) -> Vec<ClaudeRun
 }
 
 impl ClaudeProvider {
-    #[cfg(test)]
-    pub fn new(storage: Arc<Storage>, pricing: Arc<PricingStore>) -> Result<Self, ClaudeError> {
-        Ok(Self::new_scoped(
-            ClaudeRuntimeConfig {
-                definition: definition(),
-                credential_scope: ClaudeCredentialScope::Standard,
-                account_identity: None,
-                log_roots: Vec::new(),
-                include_standard_logs: true,
-                include_pi: true,
-            },
-            storage,
-            pricing,
-            ClaudeClient::new()?,
-        ))
-    }
-
     fn new_scoped(
         config: ClaudeRuntimeConfig,
         storage: Arc<Storage>,
         pricing: Arc<PricingStore>,
         client: ClaudeClient,
     ) -> Self {
+        let rate_limit = config.account_identity.as_deref().and_then(|identity| {
+            storage
+                .load_claude_rate_limit(identity)
+                .unwrap_or_else(|_| {
+                    crate::app_warn!("cache", "Claude rate limit could not be read");
+                    None
+                })
+        });
         let environment_names: &[&str] = if config.definition.id == "claude" {
             SESSION_KEY_ENVIRONMENT_NAMES
         } else {
@@ -300,9 +301,10 @@ impl ClaudeProvider {
             storage,
             pricing,
             client,
-            cached_credential_fingerprint: Mutex::new(None),
-            last_good: Mutex::new(None),
-            rate_limited_until: Mutex::new(None),
+            live_usage: Mutex::new(LiveUsageState {
+                rate_limit,
+                ..LiveUsageState::default()
+            }),
             session_key,
             web_base: WEB_BASE.into(),
             web_organization: Mutex::new(None),
@@ -320,7 +322,7 @@ impl ClaudeProvider {
         &self.definition.id
     }
 
-    fn refresh_inner(&self) -> Result<ProviderSnapshot, ClaudeError> {
+    fn refresh_inner(&self) -> Result<ProviderRefresh, ClaudeError> {
         let (base, _) = api_base_and_keychain_suffix();
         let endpoint = UsageEndpoint::from_base(&base)?;
         self.refresh_inner_with_endpoint(&endpoint)
@@ -329,10 +331,12 @@ impl ClaudeProvider {
     fn refresh_inner_with_endpoint(
         &self,
         endpoint: &UsageEndpoint,
-    ) -> Result<ProviderSnapshot, ClaudeError> {
+    ) -> Result<ProviderRefresh, ClaudeError> {
         let mut credential_reloads_remaining = 1;
         loop {
-            match self.refresh_inner_once(endpoint) {
+            let result = self.refresh_inner_once(endpoint);
+            self.ensure_account_identity_current()?;
+            match result {
                 Err(ClaudeError::CredentialsChanged) if credential_reloads_remaining > 0 => {
                     credential_reloads_remaining -= 1;
                     crate::app_info!(
@@ -340,19 +344,12 @@ impl ClaudeProvider {
                         "credential source changed during refresh; reloading current login"
                     );
                 }
-                Ok(snapshot) => {
-                    self.ensure_account_identity_current()?;
-                    return Ok(snapshot);
-                }
-                Err(error) => return Err(error),
+                result => return result,
             }
         }
     }
 
-    fn refresh_inner_once(
-        &self,
-        endpoint: &UsageEndpoint,
-    ) -> Result<ProviderSnapshot, ClaudeError> {
+    fn refresh_inner_once(&self, endpoint: &UsageEndpoint) -> Result<ProviderRefresh, ClaudeError> {
         self.ensure_account_identity_current()?;
         let candidates = load_candidates(&self.credential_scope);
         if candidates.is_empty() {
@@ -410,7 +407,7 @@ impl ClaudeProvider {
         now: chrono::DateTime<Utc>,
         pricing: &ModelPricing,
         credential_generation: &ClaudeCredentialGeneration,
-    ) -> Result<ProviderSnapshot, ClaudeError> {
+    ) -> Result<ProviderRefresh, ClaudeError> {
         let mut warnings = Vec::new();
         let usage = scan_or_cached_usage(
             &self.storage,
@@ -431,20 +428,38 @@ impl ClaudeProvider {
             &mut warnings,
         );
 
+        let mut live_usage = self
+            .live_usage
+            .lock()
+            .map_err(|_| ClaudeError::RefreshStateUnavailable)?;
+        if self.account_identity.is_none() {
+            // With no account identity, reuse in-memory values only for the same credential.
+            let fingerprint = credential.fingerprint();
+            if live_usage.credential_fingerprint != Some(fingerprint) {
+                *live_usage = LiveUsageState {
+                    credential_fingerprint: Some(fingerprint),
+                    ..LiveUsageState::default()
+                };
+            }
+        }
+
+        let local = self.local_snapshot(credential, usage, warnings, now);
         let mut web_notice = None;
         if let Some(session_key) = self.load_session_key() {
-            self.activate_live_usage_cache(credential.fingerprint());
             match self.fetch_web_usage(session_key.as_str()) {
                 WebUsageOutcome::Snapshot(body) => {
-                    match self.build_snapshot(
-                        StatusCode::OK,
-                        &body,
-                        credential,
-                        usage.clone(),
-                        warnings.clone(),
-                        now,
-                    ) {
-                        Ok(snapshot) => return Ok(snapshot),
+                    match map_usage(StatusCode::OK, &body, &credential.oauth) {
+                        Ok(mapped) => {
+                            let snapshot = ProviderSnapshot {
+                                plan: mapped.plan,
+                                quotas: mapped.quotas,
+                                value_metrics: mapped.value_metrics,
+                                refreshed_at: Utc::now(),
+                                ..local
+                            };
+                            live_usage.last_good = Some(snapshot.clone());
+                            return Ok(self.provider_refresh(snapshot, SnapshotSource::Live));
+                        }
                         Err(_) => crate::app_warn!(
                             "auth:claude",
                             "claude.ai usage response could not be mapped; using Claude Code limits"
@@ -455,161 +470,87 @@ impl ClaudeProvider {
                 WebUsageOutcome::Unavailable => {}
             }
         }
-        let mut snapshot = self.refresh_live_usage(
+        let mut refresh = self.refresh_oauth(
             credential,
             endpoint,
-            now,
-            usage,
-            warnings,
             credential_generation,
+            &mut live_usage,
+            local,
+            now,
         )?;
         if let Some(notice) = web_notice {
-            snapshot.notices.insert(0, notice);
+            refresh.snapshot.notices.insert(0, notice);
         }
-        Ok(snapshot)
+        Ok(refresh)
     }
 
-    fn refresh_live_usage(
+    fn refresh_oauth(
         &self,
         credential: &ClaudeCredential,
         endpoint: &UsageEndpoint,
-        now: chrono::DateTime<Utc>,
-        usage: crate::models::UsageHistory,
-        mut warnings: Vec<String>,
         credential_generation: &ClaudeCredentialGeneration,
-    ) -> Result<ProviderSnapshot, ClaudeError> {
-        if credential.inference_only {
-            return Ok(ProviderSnapshot {
-                provider_id: self.provider_id().into(),
-                plan: plan_name(credential),
-                quotas: Vec::new(),
-                value_metrics: Vec::new(),
-                status_metrics: Vec::new(),
-                notices: Vec::new(),
-                usage,
-                warnings,
-                refreshed_at: now,
-            });
+        live_usage: &mut LiveUsageState,
+        mut local: ProviderSnapshot,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<ProviderRefresh, ClaudeError> {
+        if let Some(limit) = live_usage.rate_limit.filter(|limit| now < limit.retry_at) {
+            return Ok(self.paused_refresh(live_usage, local, now, limit.retry_at));
         }
         if !credential.has_profile_scope() {
-            warnings.push(
-                "Re-login for live usage. Run `claude` and sign in again to restore subscription limits."
-                    .into(),
-            );
-            return Ok(ProviderSnapshot {
-                provider_id: self.provider_id().into(),
-                plan: plan_name(credential),
-                quotas: Vec::new(),
-                value_metrics: Vec::new(),
-                status_metrics: Vec::new(),
-                notices: Vec::new(),
-                usage,
-                warnings,
-                refreshed_at: now,
-            });
-        }
-        self.activate_live_usage_cache(credential.fingerprint());
-        let cooldown_until = self
-            .rate_limited_until
-            .lock()
-            .ok()
-            .and_then(|value| *value)
-            .filter(|until| now < *until);
-        if let Some(until) = cooldown_until {
-            let retry = until.signed_duration_since(now).num_seconds().max(0) as u64;
-            if let Some(mut snapshot) = self.last_good.lock().ok().and_then(|value| value.clone()) {
-                snapshot.usage = usage;
-                snapshot.warnings.push(
-                    "Claude live usage is rate limited; showing the last successful limits.".into(),
+            if !credential.inference_only {
+                local.warnings.push(
+                    "Re-login for live usage. Run `claude` and sign in again to restore subscription limits."
+                        .into(),
                 );
-                snapshot.notices = vec![rate_limit_notice(retry, true)];
-                snapshot.refreshed_at = now;
-                return Ok(snapshot);
             }
-            warnings.push(format!(
-                "Claude live usage is rate limited; retrying in about {}.",
-                retry_minutes(retry)
-            ));
-            return Ok(ProviderSnapshot {
-                provider_id: self.provider_id().into(),
-                plan: plan_name(credential),
-                quotas: Vec::new(),
-                value_metrics: Vec::new(),
-                status_metrics: Vec::new(),
-                notices: vec![rate_limit_notice(retry, false)],
-                usage,
-                warnings,
-                refreshed_at: now,
-            });
+            return Ok(self.provider_refresh(local, SnapshotSource::Live));
         }
 
         let token = credential.access_token().ok_or(ClaudeError::NotLoggedIn)?;
         let (status, body, retry_after) = self.client.fetch_usage(token, endpoint)?;
-        if auth::credential_generation(&self.credential_scope) != *credential_generation {
+        if status == StatusCode::TOO_MANY_REQUESTS && self.account_identity.is_some() {
+            self.ensure_account_identity_current()?;
+        } else if auth::credential_generation(&self.credential_scope) != *credential_generation {
             return Err(ClaudeError::CredentialsChanged);
         }
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let retry = retry_after.unwrap_or(5 * 60).min(3600);
-            if let Ok(mut until) = self.rate_limited_until.lock() {
-                *until = Some(now + Duration::seconds(retry as i64));
-            }
-            if let Some(mut snapshot) = self.last_good.lock().ok().and_then(|value| value.clone()) {
-                snapshot.usage = usage;
-                snapshot.warnings.push(format!(
-                    "Claude live usage is rate limited; retrying in about {}.",
-                    retry_minutes(retry)
-                ));
-                snapshot.notices = vec![rate_limit_notice(retry, true)];
-                snapshot.refreshed_at = now;
-                return Ok(snapshot);
-            }
-            warnings.push(format!(
-                "Claude live usage is rate limited; retrying in about {}.",
-                retry_minutes(retry)
-            ));
-            return Ok(ProviderSnapshot {
-                provider_id: self.provider_id().into(),
-                plan: plan_name(credential),
-                quotas: Vec::new(),
-                value_metrics: Vec::new(),
-                status_metrics: Vec::new(),
-                notices: vec![rate_limit_notice(retry, false)],
-                usage,
-                warnings,
-                refreshed_at: now,
-            });
-        }
-        self.build_snapshot(status, &body, credential, usage, warnings, now)
-    }
 
-    fn build_snapshot(
-        &self,
-        status: StatusCode,
-        body: &serde_json::Value,
-        credential: &ClaudeCredential,
-        usage: crate::models::UsageHistory,
-        warnings: Vec<String>,
-        now: chrono::DateTime<Utc>,
-    ) -> Result<ProviderSnapshot, ClaudeError> {
-        let mapped = map_usage(status, body, &credential.oauth)?;
+        let now = Utc::now();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let limit = next_rate_limit(now, retry_after, live_usage.rate_limit);
+            live_usage.rate_limit = Some(limit);
+            if let Some(identity) = self.account_identity.as_deref() {
+                if self
+                    .storage
+                    .save_claude_rate_limit(identity, limit)
+                    .is_err()
+                {
+                    crate::app_warn!("cache", "Claude rate limit could not be saved");
+                }
+            }
+            return Ok(self.paused_refresh(live_usage, local, now, limit.retry_at));
+        }
+
+        let mapped = map_usage(status, &body, &credential.oauth)?;
         let snapshot = ProviderSnapshot {
-            provider_id: self.provider_id().into(),
             plan: mapped.plan,
             quotas: mapped.quotas,
             value_metrics: mapped.value_metrics,
-            status_metrics: Vec::new(),
-            notices: Vec::new(),
-            usage,
-            warnings,
             refreshed_at: now,
+            ..local
         };
-        if let Ok(mut last) = self.last_good.lock() {
-            *last = Some(snapshot.clone());
+        live_usage.last_good = Some(snapshot.clone());
+        if live_usage.rate_limit.take().is_some() {
+            if let Some(identity) = self.account_identity.as_deref() {
+                if self
+                    .storage
+                    .clear_expired_claude_rate_limit(identity, now)
+                    .is_err()
+                {
+                    crate::app_warn!("cache", "Claude retry time could not be cleared");
+                }
+            }
         }
-        if let Ok(mut until) = self.rate_limited_until.lock() {
-            *until = None;
-        }
-        Ok(snapshot)
+        Ok(self.provider_refresh(snapshot, SnapshotSource::Live))
     }
 
     fn load_session_key(&self) -> Option<crate::providers::api_key::SecretString> {
@@ -708,28 +649,102 @@ impl ClaudeProvider {
         Some(organization)
     }
 
-    fn activate_live_usage_cache(&self, fingerprint: [u8; 32]) {
-        let changed = self
-            .cached_credential_fingerprint
-            .lock()
-            .map(|mut active| {
-                if active.as_ref() == Some(&fingerprint) {
-                    false
-                } else {
-                    *active = Some(fingerprint);
-                    true
-                }
-            })
-            .unwrap_or(true);
-        if !changed {
-            return;
+    fn local_snapshot(
+        &self,
+        credential: &ClaudeCredential,
+        usage: crate::models::UsageHistory,
+        warnings: Vec<String>,
+        now: chrono::DateTime<Utc>,
+    ) -> ProviderSnapshot {
+        ProviderSnapshot {
+            provider_id: self.provider_id().into(),
+            plan: plan_name(credential),
+            quotas: Vec::new(),
+            value_metrics: Vec::new(),
+            status_metrics: Vec::new(),
+            notices: Vec::new(),
+            usage,
+            warnings,
+            refreshed_at: now,
         }
-        if let Ok(mut last) = self.last_good.lock() {
-            *last = None;
+    }
+
+    fn provider_refresh(
+        &self,
+        snapshot: ProviderSnapshot,
+        source: SnapshotSource,
+    ) -> ProviderRefresh {
+        ProviderRefresh {
+            snapshot,
+            source,
+            cache_identity: self.account_identity.clone(),
+            account: None,
         }
-        if let Ok(mut until) = self.rate_limited_until.lock() {
-            *until = None;
+    }
+
+    fn paused_refresh(
+        &self,
+        live_usage: &mut LiveUsageState,
+        local: ProviderSnapshot,
+        now: chrono::DateTime<Utc>,
+        retry_at: chrono::DateTime<Utc>,
+    ) -> ProviderRefresh {
+        if live_usage.last_good.is_none() {
+            if let Some(identity) = self.account_identity.as_deref() {
+                live_usage.last_good = self
+                    .storage
+                    .load_snapshot_for_identity(
+                        self.provider_id(),
+                        CacheIdentity::Resolved(identity),
+                    )
+                    .unwrap_or_else(|_| {
+                        crate::app_warn!("cache", "Claude saved quotas could not be read");
+                        None
+                    })
+                    .filter(|snapshot| {
+                        !snapshot.quotas.is_empty() || !snapshot.value_metrics.is_empty()
+                    });
+            }
         }
+        let mut snapshot = match live_usage.last_good.clone() {
+            Some(mut saved) => {
+                saved.usage = local.usage;
+                saved.warnings = local.warnings;
+                saved
+            }
+            None => local,
+        };
+        let showing_stale_limits =
+            !snapshot.quotas.is_empty() || !snapshot.value_metrics.is_empty();
+        let retry_seconds = retry_at
+            .signed_duration_since(now)
+            .num_milliseconds()
+            .max(1) as u64;
+        snapshot.notices = vec![rate_limit_notice(
+            retry_seconds.div_ceil(1000),
+            showing_stale_limits,
+        )];
+        self.provider_refresh(snapshot, SnapshotSource::Cache)
+    }
+}
+
+fn next_rate_limit(
+    now: chrono::DateTime<Utc>,
+    retry_after: Option<u64>,
+    previous: Option<ClaudeRateLimit>,
+) -> ClaudeRateLimit {
+    let index = previous
+        .map_or(0, |limit| usize::from(limit.consecutive_limits))
+        .min(RATE_LIMIT_BACKOFF_MINUTES.len() - 1);
+    let minimum_retry_at = now + Duration::minutes(RATE_LIMIT_BACKOFF_MINUTES[index]);
+    let retry_at = retry_after
+        .and_then(|seconds| i64::try_from(seconds).ok())
+        .and_then(Duration::try_seconds)
+        .and_then(|wait| now.checked_add_signed(wait))
+        .map_or(minimum_retry_at, |server| server.max(minimum_retry_at));
+    ClaudeRateLimit {
+        retry_at,
+        consecutive_limits: (index + 1) as u8,
     }
 }
 
@@ -743,11 +758,7 @@ fn session_key_notice() -> ProviderNotice {
 }
 
 fn rate_limit_notice(retry_seconds: u64, showing_stale_limits: bool) -> ProviderNotice {
-    let retry = if retry_seconds == 0 {
-        "Ready to retry".to_owned()
-    } else {
-        format!("Retrying in about {}", retry_minutes(retry_seconds))
-    };
+    let retry = format!("Retrying in about {}", retry_minutes(retry_seconds));
     ProviderNotice {
         id: "rateLimited".into(),
         title: "Live usage paused".into(),
@@ -787,11 +798,25 @@ impl crate::providers::UsageProvider for ClaudeProvider {
         auth::has_local_credentials(&self.credential_scope)
     }
 
-    fn cache_identity(&self) -> crate::providers::CacheIdentity<'_> {
+    fn can_reuse_saved_snapshot(&self, snapshot: &ProviderSnapshot) -> bool {
+        self.account_identity.is_some()
+            && snapshot.notices.is_empty()
+            && (!snapshot.quotas.is_empty() || !snapshot.value_metrics.is_empty())
+            && self
+                .live_usage
+                .lock()
+                .is_ok_and(|state| state.rate_limit.is_none())
+    }
+
+    fn joins_active_refresh(&self) -> bool {
+        true
+    }
+
+    fn cache_identity(&self) -> CacheIdentity<'_> {
         self.account_identity
             .as_deref()
-            .map(crate::providers::CacheIdentity::Resolved)
-            .unwrap_or(crate::providers::CacheIdentity::Unresolved)
+            .map(CacheIdentity::Resolved)
+            .unwrap_or(CacheIdentity::Unavailable)
     }
 
     fn supports_account_names(&self) -> bool {
@@ -806,9 +831,7 @@ impl crate::providers::UsageProvider for ClaudeProvider {
         self.session_key.is_some()
     }
 
-    fn api_key_status(
-        &self,
-    ) -> Option<Result<crate::models::ApiKeyStatus, crate::providers::ProviderError>> {
+    fn api_key_status(&self) -> Option<Result<crate::models::ApiKeyStatus, ProviderError>> {
         Some(
             self.session_key
                 .as_ref()?
@@ -817,7 +840,7 @@ impl crate::providers::UsageProvider for ClaudeProvider {
         )
     }
 
-    fn save_api_key(&self, value: &str) -> Result<(), crate::providers::ProviderError> {
+    fn save_api_key(&self, value: &str) -> Result<(), ProviderError> {
         self.session_key
             .as_ref()
             .ok_or_else(|| session_key_storage_error("unavailable"))?
@@ -825,7 +848,7 @@ impl crate::providers::UsageProvider for ClaudeProvider {
             .map_err(session_key_storage_error)
     }
 
-    fn delete_api_key(&self) -> Result<(), crate::providers::ProviderError> {
+    fn delete_api_key(&self) -> Result<(), ProviderError> {
         self.session_key
             .as_ref()
             .ok_or_else(|| session_key_storage_error("unavailable"))?
@@ -833,38 +856,48 @@ impl crate::providers::UsageProvider for ClaudeProvider {
             .map_err(session_key_storage_error)
     }
 
-    fn refresh(&self) -> Result<ProviderSnapshot, crate::providers::ProviderError> {
-        self.refresh_inner().map_err(|error| {
-            use crate::models::ProviderErrorKind as Kind;
+    fn refresh(&self) -> Result<ProviderSnapshot, ProviderError> {
+        self.refresh_for_service().map(|refresh| refresh.snapshot)
+    }
 
-            let kind = match error {
-                ClaudeError::NotLoggedIn
-                | ClaudeError::DesktopAppOnly
-                | ClaudeError::TokenExpired
-                | ClaudeError::CredentialsChanged
-                | ClaudeError::AccountChanged => Kind::Authentication,
-                ClaudeError::InvalidOAuthUrl | ClaudeError::InvalidResponse => {
-                    Kind::InvalidResponse
-                }
-                ClaudeError::RequestFailed(429) => Kind::RateLimited,
-                ClaudeError::RequestFailed(_) | ClaudeError::ConnectionFailed => Kind::Network,
-                ClaudeError::LocalUsage => Kind::LocalData,
-                ClaudeError::AccountStore(_) => Kind::Internal,
-            };
-            crate::providers::ProviderError::from_display(kind, error)
-        })
+    fn refresh_for_service(&self) -> Result<ProviderRefresh, ProviderError> {
+        self.refresh_inner().map_err(provider_error)
     }
 }
 
-fn session_key_storage_error(error: impl std::fmt::Display) -> crate::providers::ProviderError {
+fn session_key_storage_error(error: impl std::fmt::Display) -> ProviderError {
     crate::app_warn!(
         "auth:claude",
         "claude.ai session key storage failed ({error})"
     );
-    crate::providers::ProviderError::new(
+    ProviderError::new(
         crate::models::ProviderErrorKind::CredentialStorage,
         "The claude.ai session key could not be accessed in secure storage.",
     )
+}
+
+fn provider_error(error: ClaudeError) -> ProviderError {
+    use crate::models::ProviderErrorKind as Kind;
+
+    let kind = match error {
+        ClaudeError::NotLoggedIn
+        | ClaudeError::DesktopAppOnly
+        | ClaudeError::TokenExpired
+        | ClaudeError::CredentialsChanged
+        | ClaudeError::AccountChanged => Kind::Authentication,
+        ClaudeError::InvalidOAuthUrl | ClaudeError::InvalidResponse => Kind::InvalidResponse,
+        ClaudeError::RequestFailed(429) => Kind::RateLimited,
+        ClaudeError::RequestFailed(_) | ClaudeError::ConnectionFailed => Kind::Network,
+        ClaudeError::LocalUsage => Kind::LocalData,
+        ClaudeError::AccountStore(_) | ClaudeError::RefreshStateUnavailable => Kind::Internal,
+    };
+    let account_changed = matches!(error, ClaudeError::AccountChanged);
+    let error = ProviderError::from_display(kind, error);
+    if account_changed {
+        error.without_snapshot()
+    } else {
+        error
+    }
 }
 
 #[cfg(test)]
@@ -882,9 +915,14 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::{
-        models::{ProviderNoticeTone, ProviderSnapshot, UsageHistory},
+        models::{ProviderNoticeTone, ProviderSnapshot, ProviderViewState, SnapshotSource},
         pricing::PricingStore,
-        providers::api_key::{ApiKeyStore, EnvironmentReader, SecretBackend, SecretBytes},
+        providers::{
+            api_key::{ApiKeyStore, EnvironmentReader, SecretBackend, SecretBytes},
+            test_http, CacheIdentity, ProviderError, ProviderRefresh, ProviderRegistry,
+            UsageProvider,
+        },
+        service::ProviderService,
         storage::Storage,
     };
 
@@ -892,8 +930,8 @@ mod tests {
         accounts::{self, ClaudeAccount, ClaudeAccountDiscovery},
         auth::ClaudeCredentialScope,
         client::{ClaudeClient, UsageEndpoint},
-        definition, definition_for, rate_limit_notice, runtime_configs, ClaudeError,
-        ClaudeProvider, ClaudeRuntimeConfig,
+        definition, definition_for, next_rate_limit, provider_error, rate_limit_notice,
+        runtime_configs, ClaudeError, ClaudeProvider, ClaudeRuntimeConfig,
     };
 
     fn credential_json(access: &str, refresh: &str, plan: &str) -> String {
@@ -1013,34 +1051,262 @@ mod tests {
         );
     }
 
+    struct ClaudeAtEndpoint {
+        runtime: ClaudeProvider,
+        endpoint: UsageEndpoint,
+    }
+
+    impl UsageProvider for ClaudeAtEndpoint {
+        fn definition(&self) -> crate::models::ProviderDefinition {
+            self.runtime.definition()
+        }
+
+        fn has_local_credentials(&self) -> bool {
+            self.runtime.has_local_credentials()
+        }
+
+        fn cache_identity(&self) -> CacheIdentity<'_> {
+            self.runtime.cache_identity()
+        }
+
+        fn can_reuse_saved_snapshot(&self, snapshot: &ProviderSnapshot) -> bool {
+            self.runtime.can_reuse_saved_snapshot(snapshot)
+        }
+
+        fn refresh(&self) -> Result<ProviderSnapshot, ProviderError> {
+            self.refresh_for_service().map(|refresh| refresh.snapshot)
+        }
+
+        fn refresh_for_service(&self) -> Result<ProviderRefresh, ProviderError> {
+            self.runtime
+                .refresh_inner_with_endpoint(&self.endpoint)
+                .map_err(provider_error)
+        }
+    }
+
+    fn test_service(
+        scope: &ClaudeCredentialScope,
+        storage: &Arc<Storage>,
+        pricing: &Arc<PricingStore>,
+        base: &str,
+    ) -> Arc<ProviderService> {
+        let runtime = ClaudeProvider::new_scoped(
+            ClaudeRuntimeConfig {
+                definition: definition(),
+                credential_scope: scope.clone(),
+                account_identity: accounts::identity_for_scope(scope),
+                log_roots: Vec::new(),
+                include_standard_logs: false,
+                include_pi: false,
+            },
+            storage.clone(),
+            pricing.clone(),
+            ClaudeClient::new().unwrap(),
+        );
+        let provider = Arc::new(ClaudeAtEndpoint {
+            runtime,
+            endpoint: UsageEndpoint::from_base(base).unwrap(),
+        });
+        Arc::new(ProviderService::new(
+            Arc::new(ProviderRegistry::new(vec![provider]).unwrap()),
+            storage.clone(),
+        ))
+    }
+
+    fn refresh(service: &Arc<ProviderService>, force: bool) -> ProviderViewState {
+        tauri::async_runtime::block_on(service.refresh("claude", force))
+    }
+
     #[test]
-    fn account_change_clears_live_usage_and_rate_limit_cache() {
+    fn claude_rate_limit_preserves_saved_quota_and_waits_across_launches() {
         let directory = tempdir().unwrap();
-        let storage = Arc::new(Storage::open(&directory.path().join("openquota.db")).unwrap());
-        let pricing = Arc::new(PricingStore::new(directory.path().join("pricing")).unwrap());
-        let provider = ClaudeProvider::new(storage, pricing).unwrap();
-        let snapshot = ProviderSnapshot {
-            provider_id: "claude".into(),
-            plan: None,
-            quotas: Vec::new(),
-            value_metrics: Vec::new(),
-            status_metrics: Vec::new(),
-            notices: Vec::new(),
-            usage: UsageHistory::default(),
-            warnings: Vec::new(),
-            refreshed_at: Utc::now(),
+        let root = directory.path();
+        let credential_path = root.join(".credentials.json");
+        let identity_path = root.join(".claude.json");
+        fs::write(
+            &credential_path,
+            credential_json("access-a", "refresh-a", "max"),
+        )
+        .unwrap();
+        fs::write(
+            &identity_path,
+            r#"{"oauthAccount":{"accountUuid":"a","organizationUuid":"org"}}"#,
+        )
+        .unwrap();
+        let scope = ClaudeCredentialScope::ConfigDir {
+            path: root.to_path_buf(),
+            keychain_literal: root.to_string_lossy().into_owned(),
         };
+        let identity = accounts::identity_for_scope(&scope).unwrap();
+        let database = root.join("openquota.db");
+        let storage = Arc::new(Storage::open(&database).unwrap());
+        let pricing = Arc::new(PricingStore::new(root.join("pricing")).unwrap());
 
-        provider.activate_live_usage_cache([1; 32]);
-        *provider.last_good.lock().unwrap() = Some(snapshot);
-        *provider.rate_limited_until.lock().unwrap() = Some(Utc::now() + Duration::minutes(5));
-        provider.activate_live_usage_cache([1; 32]);
-        assert!(provider.last_good.lock().unwrap().is_some());
-        assert!(provider.rate_limited_until.lock().unwrap().is_some());
+        let first = test_http::serve_once(
+            200,
+            &[],
+            r#"{"seven_day":{"utilization":25,"resets_at":"2099-01-01T00:00:00Z"}}"#,
+        );
+        let good = refresh(&test_service(&scope, &storage, &pricing, &first), true)
+            .snapshot
+            .unwrap();
+        assert_eq!(good.quotas[0].used_percent, 25.0);
 
-        provider.activate_live_usage_cache([2; 32]);
-        assert!(provider.last_good.lock().unwrap().is_none());
-        assert!(provider.rate_limited_until.lock().unwrap().is_none());
+        let limited = test_http::serve_once(429, &[("Retry-After", "2820")], "Too Many Requests");
+        let service = test_service(&scope, &storage, &pricing, &limited);
+        let cached = refresh(&service, false);
+        assert_eq!(cached.source, SnapshotSource::Cache);
+        assert!(!cached.stale);
+        assert_eq!(cached.snapshot.as_ref(), Some(&good));
+        let paused = refresh(&service, true);
+        assert_eq!(paused.source, SnapshotSource::Cache);
+        assert!(service.state().providers["claude"].stale);
+        let retained = paused.snapshot.unwrap();
+        assert_eq!(retained.quotas, good.quotas);
+        assert_eq!(retained.refreshed_at, good.refreshed_at);
+        assert!(retained.notices[0].message.contains("47 minutes"));
+        let rate_limit = storage.load_claude_rate_limit(&identity).unwrap().unwrap();
+        assert_eq!(rate_limit.consecutive_limits, 1);
+        let persisted = storage
+            .load_snapshot_for_identity("claude", CacheIdentity::Resolved(&identity))
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted, good);
+
+        fs::write(
+            &credential_path,
+            credential_json("access-a-new", "refresh-a-new", "max"),
+        )
+        .unwrap();
+        let rotated = refresh(&service, true);
+        assert!(rotated.error.is_none());
+        assert_eq!(rotated.snapshot.unwrap().quotas, good.quotas);
+        drop(service);
+        drop(storage);
+
+        let storage = Arc::new(Storage::open(&database).unwrap());
+        let listening = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listening.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listening.local_addr().unwrap());
+        let restarted = test_service(&scope, &storage, &pricing, &base);
+        for force in [false, true] {
+            let paused = refresh(&restarted, force);
+            assert_eq!(paused.source, SnapshotSource::Cache);
+            assert_eq!(paused.snapshot.unwrap().quotas, good.quotas);
+        }
+        assert_eq!(
+            listening.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            storage.load_claude_rate_limit(&identity).unwrap(),
+            Some(rate_limit)
+        );
+
+        fs::write(
+            &identity_path,
+            r#"{"oauthAccount":{"accountUuid":"b","organizationUuid":"org"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &credential_path,
+            credential_json("access-b", "refresh-b", "max"),
+        )
+        .unwrap();
+        let switched = refresh(&restarted, true);
+        assert!(switched.snapshot.is_none());
+        assert_eq!(switched.source, SnapshotSource::None);
+        let identity_b = accounts::identity_for_scope(&scope).unwrap();
+        assert_eq!(storage.load_claude_rate_limit(&identity_b).unwrap(), None);
+        let second_limit = test_http::serve_once(429, &[("Retry-After", "60")], "{}");
+        let second_account = test_service(&scope, &storage, &pricing, &second_limit);
+        assert!(second_account.state().providers["claude"]
+            .snapshot
+            .is_none());
+        let first_read_b = refresh(&second_account, false);
+        assert!(first_read_b.error.is_none());
+        assert!(!first_read_b.stale);
+        assert!(first_read_b.snapshot.unwrap().quotas.is_empty());
+        let rate_limit_b = storage
+            .load_claude_rate_limit(&identity_b)
+            .unwrap()
+            .unwrap();
+        assert!(rate_limit_b.retry_at < rate_limit.retry_at);
+        assert_eq!(
+            storage.load_claude_rate_limit(&identity).unwrap(),
+            Some(rate_limit)
+        );
+
+        // Expire the persisted deadline for account A without making the test sleep.
+        drop(second_account);
+        drop(restarted);
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        let expire_wait = || {
+            connection
+                .execute(
+                    "UPDATE claude_rate_limits SET retry_at_ms = ?1 WHERE identity_key = ?2",
+                    rusqlite::params![
+                        (Utc::now() - Duration::seconds(1)).timestamp_millis(),
+                        identity
+                    ],
+                )
+                .unwrap();
+        };
+        expire_wait();
+        fs::write(
+            &identity_path,
+            r#"{"oauthAccount":{"accountUuid":"a","organizationUuid":"org"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &credential_path,
+            credential_json("access-a-new", "refresh-a-new", "max"),
+        )
+        .unwrap();
+        let still_limited = test_http::serve_once(429, &[], "{}");
+        let service = test_service(&scope, &storage, &pricing, &still_limited);
+        let paused_again = refresh(&service, false).snapshot.unwrap();
+        assert_eq!(paused_again.quotas, good.quotas);
+        assert!(paused_again.notices[0].message.contains("10 minutes"));
+        let rate_limit = storage.load_claude_rate_limit(&identity).unwrap().unwrap();
+        assert_eq!(rate_limit.consecutive_limits, 2);
+
+        expire_wait();
+        let recovered = test_http::serve_once(
+            200,
+            &[],
+            r#"{"seven_day":{"utilization":32,"resets_at":"2099-01-01T00:00:00Z"}}"#,
+        );
+        let service = test_service(&scope, &storage, &pricing, &recovered);
+        let live = refresh(&service, false);
+        assert_eq!(live.source, SnapshotSource::Live);
+        assert!(!live.stale);
+        let snapshot = live.snapshot.unwrap();
+        assert_eq!(snapshot.quotas[0].used_percent, 32.0);
+        assert!(snapshot.notices.is_empty());
+        assert!(snapshot.refreshed_at > good.refreshed_at);
+        assert!(storage.load_claude_rate_limit(&identity).unwrap().is_none());
+    }
+
+    #[test]
+    fn rate_limit_backoff_grows_and_respects_longer_server_waits() {
+        let now = Utc::now();
+        let mut previous = None;
+        for minutes in [5, 10, 20, 40, 60, 60] {
+            let limit = next_rate_limit(now, Some(60), previous);
+            assert_eq!(limit.retry_at, now + Duration::minutes(minutes));
+            previous = Some(limit);
+        }
+        assert_eq!(
+            next_rate_limit(now, Some(5400), previous).retry_at,
+            now + Duration::minutes(90)
+        );
+        for header in [Some(0), Some(u64::MAX)] {
+            assert_eq!(
+                next_rate_limit(now, header, None).retry_at,
+                now + Duration::minutes(5)
+            );
+        }
     }
 
     #[test]
@@ -1119,9 +1385,9 @@ mod tests {
         .unwrap();
         first_response_tx.send(()).unwrap();
 
-        let error = refresh.join().unwrap().unwrap_err();
+        let result = refresh.join().unwrap();
         let authorization = server.join().unwrap();
-        assert!(matches!(error, ClaudeError::AccountChanged));
+        assert!(matches!(result, Err(ClaudeError::AccountChanged)));
         assert_eq!(authorization, "Bearer account-a");
         assert_eq!(
             fs::read_to_string(credential_path).unwrap(),
@@ -1242,7 +1508,10 @@ mod tests {
         let provider = session_key_provider(directory.path(), base.clone());
         let endpoint = UsageEndpoint::from_base(&base).unwrap();
 
-        let snapshot = provider.refresh_inner_with_endpoint(&endpoint).unwrap();
+        let snapshot = provider
+            .refresh_inner_with_endpoint(&endpoint)
+            .unwrap()
+            .snapshot;
         let requests = server.join().unwrap();
 
         assert_eq!(snapshot.quotas[0].used_percent, 40.0);
@@ -1267,7 +1536,10 @@ mod tests {
         let provider = session_key_provider(directory.path(), base.clone());
         let endpoint = UsageEndpoint::from_base(&base).unwrap();
 
-        let snapshot = provider.refresh_inner_with_endpoint(&endpoint).unwrap();
+        let snapshot = provider
+            .refresh_inner_with_endpoint(&endpoint)
+            .unwrap()
+            .snapshot;
         server.join().unwrap();
 
         assert_eq!(snapshot.quotas[0].used_percent, 25.0);
