@@ -20,10 +20,8 @@ impl UsageEndpoint {
         {
             return Err(ClaudeError::InvalidOAuthUrl);
         }
-        if url.scheme() != "https" {
-            if url.scheme() != "http" || !is_loopback(&url) {
-                return Err(ClaudeError::InvalidOAuthUrl);
-            }
+        if url.scheme() != "https" && (url.scheme() != "http" || !is_loopback(&url)) {
+            return Err(ClaudeError::InvalidOAuthUrl);
         }
         url.path_segments_mut()
             .map_err(|_| ClaudeError::InvalidOAuthUrl)?
